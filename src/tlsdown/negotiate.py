@@ -13,6 +13,27 @@ FORWARD_SECRET = ("x25519", "secp256r1", "secp384r1")
 ALPN = ("h2", "http/1.1", "h3")
 SUITE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
 
+_DOCUMENT_KEYS = {"server", "policy"}
+_SERVER_KEYS = {
+    "max_version",
+    "min_version",
+    "groups",
+    "alpn",
+    "require_forward_secrecy",
+    "allow_resumption",
+    "max_ticket_age",
+}
+_HELLO_KEYS = {
+    "version",
+    "suite",
+    "group",
+    "alpn",
+    "sentinel",
+    "resumed",
+    "ticket_version",
+    "ticket_age",
+}
+
 
 def _fail():
     raise ValueError(ERROR)
@@ -63,14 +84,10 @@ def profile():
 
 def parse_server(document):
     """Validate one server document and freeze its negotiation policy."""
-    if not isinstance(document, dict):
-        _fail()
-    if set(document) != {"server", "policy"}:
+    if not isinstance(document, dict) or set(document) != _DOCUMENT_KEYS:
         _fail()
     server = document["server"]
-    keys = {"max_version", "min_version", "groups", "alpn", "require_forward_secrecy",
-            "allow_resumption", "max_ticket_age"}
-    if not isinstance(server, dict) or set(server) != keys:
+    if not isinstance(server, dict) or set(server) != _SERVER_KEYS:
         _fail()
     top = _version(server["max_version"])
     bottom = _version(server["min_version"])
@@ -81,9 +98,7 @@ def parse_server(document):
         _fail()
     frozen_groups = []
     for item in groups:
-        if item not in GROUPS:
-            _fail()
-        if item in frozen_groups:
+        if item not in GROUPS or item in frozen_groups:
             _fail()
         frozen_groups.append(item)
     alpn = server["alpn"]
@@ -91,9 +106,7 @@ def parse_server(document):
         _fail()
     frozen_alpn = []
     for item in alpn:
-        if item not in ALPN:
-            _fail()
-        if item in frozen_alpn:
+        if item not in ALPN or item in frozen_alpn:
             _fail()
         frozen_alpn.append(item)
     for key in ("require_forward_secrecy", "allow_resumption"):
@@ -113,19 +126,7 @@ def parse_server(document):
 
 def read_hello(hello):
     """Validate one client hello and freeze its negotiation offer."""
-    if not isinstance(hello, dict):
-        _fail()
-    keys = {
-        "version",
-        "suite",
-        "group",
-        "alpn",
-        "sentinel",
-        "resumed",
-        "ticket_version",
-        "ticket_age",
-    }
-    if set(hello) != keys:
+    if not isinstance(hello, dict) or set(hello) != _HELLO_KEYS:
         _fail()
     version = _version(hello["version"])
     suite = _suite(hello["suite"])
@@ -138,27 +139,25 @@ def read_hello(hello):
     sentinel = hello["sentinel"]
     if not isinstance(sentinel, str) or sentinel not in ("", SENTINEL_12):
         _fail()
-    if not isinstance(hello["resumed"], bool):
+    resumed = hello["resumed"]
+    if not isinstance(resumed, bool):
         _fail()
     ticket_version = hello["ticket_version"]
-    if ticket_version == "":
-        pass
-    else:
+    if ticket_version != "":
         _version(ticket_version)
     age = _count(hello["ticket_age"], 0, 60)
-    if hello["resumed"]:
+    if resumed:
         if not ticket_version:
             _fail()
-    else:
-        if ticket_version or age:
-            _fail()
+    elif ticket_version or age:
+        _fail()
     return {
         "version": version,
         "suite": suite,
         "group": group,
         "alpn": alpn,
         "sentinel": sentinel,
-        "resumed": hello["resumed"],
+        "resumed": resumed,
         "ticket_version": ticket_version,
         "ticket_age": age,
     }
@@ -170,9 +169,9 @@ def version_rank(version):
 
 
 def sentinel_expected(state, version):
-    """Report the downgrade sentinel a hello must carry for this version."""
+    """Return the downgrade sentinel a hello must carry for this version."""
     value = _version(version)
-    if value == "1.2":
+    if state["max_version"] == VERSIONS[1] and value == VERSIONS[0]:
         return SENTINEL_12
     return SENTINEL_13
 
@@ -197,44 +196,19 @@ def suite_ok(state, hello):
     return True
 
 
-def _hello_reason(state, fields):
-    if RANK[fields["version"]] < RANK[state["min_version"]]:
-        return "version_too_low"
-    if RANK[fields["version"]] >= RANK[state["max_version"]]:
-        return "version_too_high"
-    return ""
+def _drop(stage, reason):
+    """Build a rolled-back rejection report.
 
-
-def _version_reason(state, fields):
-    if fields["sentinel"] and fields["sentinel"] != sentinel_expected(state, fields["version"]):
-        return "downgrade_sentinel"
-    return ""
-
-
-def _suite_reason(state, fields):
-    if fields["version"] == "1.2" and fields["suite"].startswith("tls_"):
-        return "bad_suite"
-    if state["require_forward_secrecy"] and fields["group"] not in FORWARD_SECRET:
-        return "bad_group"
-    return ""
-
-
-def _emit_reason(state, fields):
-    if not fields["resumed"]:
-        return ""
-    if not state["allow_resumption"]:
-        return "resumption_denied"
-    if fields["ticket_age"] >= state["max_ticket_age"]:
-        return "ticket_expired"
-    return ""
-
-
-def _dropped(stage, reason):
+    Only the stage prefix executed up to and including the failing stage is
+    reported; every negotiated field is cleared so a rejected offer can never
+    be mistaken for an installed session.
+    """
+    reached = STAGES.index(stage) + 1
     return {
         "state": "dropped",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES),
+        "stages": list(STAGES[:reached]),
         "action": "",
         "version": "",
         "suite": "",
@@ -245,28 +219,69 @@ def _dropped(stage, reason):
     }
 
 
+def _version_reason(state, fields):
+    """Stage 3: inclusive version window and downgrade-sentinel freshness."""
+    rank = RANK[fields["version"]]
+    if rank < RANK[state["min_version"]]:
+        return "version_too_low"
+    if rank > RANK[state["max_version"]]:
+        return "version_too_high"
+    if fields["sentinel"] != sentinel_expected(state, fields["version"]):
+        return "downgrade_sentinel"
+    return ""
+
+
+def _suite_reason(state, fields):
+    """Stage 4: suite family, forward secrecy, group membership and ALPN."""
+    if fields["version"] == "1.3":
+        if not fields["suite"].startswith("tls_"):
+            return "bad_suite"
+    else:
+        if fields["suite"].startswith("tls_"):
+            return "bad_suite"
+        if state["require_forward_secrecy"] and "ecdhe" not in fields["suite"]:
+            return "not_forward_secret"
+    if fields["group"] not in state["groups"]:
+        return "bad_group"
+    if state["require_forward_secrecy"] and fields["group"] not in FORWARD_SECRET:
+        return "bad_group"
+    if fields["alpn"] not in state["alpn"]:
+        return "bad_alpn"
+    return ""
+
+
+def _emit_reason(state, fields):
+    """Stage 5: resumption permission, ticket/handshake version and age."""
+    if not fields["resumed"]:
+        return ""
+    if not state["allow_resumption"]:
+        return "resumption_denied"
+    if RANK[fields["ticket_version"]] > RANK[fields["version"]]:
+        return "resumption_downgrade"
+    if fields["ticket_age"] > state["max_ticket_age"]:
+        return "ticket_expired"
+    return ""
+
+
 def run_hello(document, hello):
     """Walk document, hello, version, suite and emit for one offer."""
     try:
         state = parse_server(document)
     except (ValueError, TypeError):
-        return _dropped("document", "bad_document")
+        return _drop("document", "bad_document")
     try:
         fields = read_hello(hello)
     except (ValueError, TypeError):
-        return _dropped("hello", "bad_hello")
-    reason = _hello_reason(state, fields)
-    if reason:
-        return _dropped("hello", reason)
+        return _drop("hello", "bad_hello")
     reason = _version_reason(state, fields)
     if reason:
-        return _dropped("version", reason)
+        return _drop("version", reason)
     reason = _suite_reason(state, fields)
     if reason:
-        return _dropped("suite", reason)
+        return _drop("suite", reason)
     reason = _emit_reason(state, fields)
     if reason:
-        return _dropped("emit", reason)
+        return _drop("emit", reason)
     return {
         "state": "accepted",
         "stage": "emit",
